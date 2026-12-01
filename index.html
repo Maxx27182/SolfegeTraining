@@ -71,6 +71,11 @@
   .pbar { display:flex; flex-direction:column; align-items:center; gap:8px; margin:12px 0 0; font:.95rem system-ui,sans-serif; color:var(--muted); }
   .pbar input[type=number] { width:56px; padding:5px; color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:6px; }
   body[data-mode="practice"] #cv { touch-action:none; cursor:grab; }
+  body:not(.mic) .mic-only { display:none; }
+  #micBar { flex:1; height:12px; position:relative; overflow:hidden; background:var(--card); border:1px solid var(--line); border-radius:6px; }
+  #micLvl { display:block; height:100%; width:0; background:#2a9d4a; }
+  #micLvl.hit { background:#e63946; }
+  .mhint { font:.8rem/1.35 system-ui,sans-serif; color:var(--muted); margin:-4px 0 8px; }
   .tools .pimp { flex:1 1 100%; text-align:center; } .tools .pimp .btn { display:inline-block; }
   #midiStatus { font:.9rem system-ui,sans-serif; color:var(--muted); }
   #ver { font:.75rem system-ui,sans-serif; color:var(--muted); }
@@ -235,6 +240,10 @@
   <div class="row"><span id="midiStatus">Aucun piano connecté</span></div>
   <div class="row prac-only"><span>Vitesse du morceau</span><input type="range" id="speed" min="20" max="100" step="5" value="100" aria-label="Vitesse du morceau"><span style="white-space:nowrap"><output id="speedVal">100</output> %</span></div>
   <div class="row prac-only"><label><input type="checkbox" id="wait"> Attendre mes notes</label></div>
+  <div class="row prac-only"><label><input type="checkbox" id="micOn"> Écouter un piano acoustique (micro)</label></div>
+  <div class="row prac-only mic-only"><span>Sensibilité</span><input type="range" id="micThr" min="3" max="20" step="1" value="8" aria-label="Sensibilité du micro"><span style="white-space:nowrap"><output id="micThrV">8</output> dB</span></div>
+  <div class="row prac-only mic-only"><div id="micBar"><i id="micLvl"></i></div><span id="micDb" style="white-space:nowrap;min-width:6.5em;text-align:right">–</span></div>
+  <div class="prac-only mic-only mhint">Posez le téléphone près du piano. Chaque nouvelle note (ou accord) jouée est détectée, mais pas sa hauteur. La barre devient rouge à chaque attaque détectée ; ajustez la sensibilité pour qu'elle ne réagisse qu'à vos notes.</div>
   <div class="row prac-only"><label><input type="checkbox" id="loop" checked> Reprendre en boucle à la fin du morceau (ou des mesures choisies)</label></div>
   <div class="row dict-only"><span>Notes de la dictée</span><span><select id="rangeLo" aria-label="Première note"></select> à <select id="rangeHi" aria-label="Dernière note"></select></span></div>
   <div class="row"><label><input type="checkbox" id="metOn"> Métronome</label><span><output id="bpmVal">80</output> bpm</span></div>
@@ -740,7 +749,7 @@ try { navigator.permissions.query({ name: 'midi' }).then(p => { if (p.state !== 
 
 /* ================= Réglages, métronome, modes ================= */
 const $ = id => document.getElementById(id);
-const APP_VERSION = 'v37';          // à garder identique au numéro de cache dans sw.js
+const APP_VERSION = 'v38';          // à garder identique au numéro de cache dans sw.js
 $('ver').textContent = APP_VERSION;
 
 /* --- Intervalle de la dictée : listes Do2 ... Si5 --- */
@@ -757,7 +766,7 @@ function rangeChanged(e) {
 $('rangeLo').addEventListener('change', rangeChanged); $('rangeHi').addEventListener('change', rangeChanged);
 const PCS = [0, 2, 4, 5, 7, 9, 11];
 let mode = 'dictee';
-const SETTINGS = ['metOn', 'bpm', 'metVol', 'metSound', 'theme', 'sound', 'strictOct', 'octs', 'hideNames', 'showDur', 'keySig', 'recBpm', 'recTs', 'quant', 'realPiano', 'rangeLo', 'rangeHi', 'hilite', 'loop'];
+const SETTINGS = ['metOn', 'bpm', 'metVol', 'metSound', 'theme', 'sound', 'strictOct', 'octs', 'hideNames', 'showDur', 'keySig', 'recBpm', 'recTs', 'quant', 'realPiano', 'rangeLo', 'rangeHi', 'hilite', 'loop', 'micThr'];
 
 /* --- Réglages sauvegardés dans localStorage --- */
 function saveSettings() {
@@ -815,6 +824,7 @@ let recNotes = [], openN = {}, t0rec = 0, pr = null, song = null, recOn = false;
 function setMode(m) {
   mode = m; document.body.dataset.mode = m;
   if (document.body.classList.contains('fs')) setFs(false);
+  if (m !== 'practice' && $('micOn').checked) { $('micOn').checked = false; micStop(); }
   recNotes = []; openN = {}; pr = null; curLesson = null; $('res').textContent = ''; clearTimeout(loopT); $('start').textContent = '▶ Démarrer';
   recOn = false; $('recBtn').textContent = '● Enregistrer'; if (m === 'record') $('res').textContent = 'Appuyez sur « Enregistrer », puis jouez.';
   if (m === 'dictee') restart();
@@ -1083,6 +1093,18 @@ const KS_B = { sharp: ['F3','C3','G3','D3','A2','E3','B2'], flat: ['B2','E3','A2
 const KS_X0 = 82;
 const keyStep = () => 1.55 * H;
 function keyLimit(sf) { return Math.max(90, Math.min(KS_X0 + Math.abs(sf) * keyStep() + 6, READ_X - 4)); }   // les notes ne passent pas sur l'armure
+/* Chiffrage de la mesure (ex. 3/4), à droite de l'armure : un chiffre dans chaque moitié de chaque portée. Renvoie l'abscisse de son bord droit. */
+function drawTimeSig(num, den, sf) {
+  const f = 4.6 * H, x = KS_X0 + Math.abs(sf) * keyStep() + 5;
+  ctx.font = 'bold ' + f + 'px serif'; ctx.textAlign = 'center';
+  const w = Math.max(ctx.measureText(String(num)).width, ctx.measureText(String(den)).width), cx = x + w / 2;
+  [TREBLE_LINES, BASS_LINES].forEach(L => {
+    const top = noteToY(L[4]), c1 = top + S, c2 = top + 3 * S;            // centres des moitiés haute et basse de la portée
+    ctx.fillText(String(num), cx, c1 + 0.36 * f); ctx.fillText(String(den), cx, c2 + 0.36 * f);
+  });
+  ctx.textAlign = 'start';
+  return x + w;
+}
 function drawKeySig(sf) {
   if (!sf) return;
   const k = sf > 0 ? 'sharp' : 'flat';
@@ -1224,19 +1246,20 @@ function renderSong(ink, red) {
   }
   if (!pr) return;
   curKey = effKey(); setInk(ink); drawKeySig(curKey);
+  const tsx = drawTimeSig(pr.num, pr.den, curKey);
   const u0 = tickToU(pr.cur), px = tk => READ_X + (tickToU(tk) - u0) * H;   // position écran d'un instant musical
   const yT = noteToY(TREBLE_LINES[4]), yB = noteToY(BASS_LINES[0]);
   setInk(ink); ctx.lineWidth = 1; ctx.font = '11px system-ui';
   for (let m = pr.m1; m <= pr.m2 + 1; m++) {              // barres de mesure numérotées
     const x = px((m - 1) * pr.tpm);
-    if (x > 90 && x < W) { ctx.beginPath(); ctx.moveTo(x, yT); ctx.lineTo(x, yB); ctx.stroke(); ctx.fillText(m, x + 3, yT - 6); }
+    if (x > Math.max(90, tsx + 3) && x < W) { ctx.beginPath(); ctx.moveTo(x, yT); ctx.lineTo(x, yB); ctx.stroke(); ctx.fillText(m, x + 3, yT - 6); }
   }
   const items = [];                                       // colonnes proches de l'écran (marge pour ne pas couper une barre)
   pr.steps.forEach(s => {
     const x = px(s.tick); if (x < -100 || x > W + 100) return;
     items.push({ x, tick: s.tick, midis: s.midis, col: s.done ? '#2a9d4a' : s.missed ? red : ink, ks: s.durs.map(d => durKind(d / pr.tpq)) });
   });
-  drawColumns(items, (a, b) => Math.floor(a.tick / pr.tpq) === Math.floor(b.tick / pr.tpq) && b.tick - a.tick <= pr.tpq * 0.5 + 1, keyLimit(curKey), W + 20);
+  drawColumns(items, (a, b) => Math.floor(a.tick / pr.tpq) === Math.floor(b.tick / pr.tpq) && b.tick - a.tick <= pr.tpq * 0.5 + 1, Math.min(READ_X - 4, Math.max(keyLimit(curKey), tsx + 4)), W + 20);
   ctx.strokeStyle = red; ctx.lineWidth = 2.5;
   ctx.beginPath(); ctx.moveTo(READ_X, noteToY(MAX_IDX + 3)); ctx.lineTo(READ_X, noteToY(MIN_IDX - 2)); ctx.stroke();
 }
@@ -1436,7 +1459,7 @@ function parseMidi(buf) {
     else steps.push({ tick: o.tick, midis: [o.midi], durs: [o.val] });
   });
   const tpm = tpq * 4 * num / den;
-  return { steps, tpq, tpm, bpm: bpm || 100, key, measures: Math.floor(steps[steps.length - 1].tick / tpm) + 1 };
+  return { steps, tpq, tpm, num, den, bpm: bpm || 100, key, measures: Math.floor(steps[steps.length - 1].tick / tpm) + 1 };
 }
 $('file').addEventListener('change', async e => {
   const f = e.target.files[0]; if (!f) return;
@@ -1463,7 +1486,7 @@ function startPractice(again) {
   const bpm = Math.max(20, Math.round(song.bpm * $('speed').value / 100));   // tempo = tempo du fichier x vitesse choisie
   $('bpm').value = bpm; applySettings();                                       // le métronome suit
   const tick0 = (m1 - 1) * song.tpm - 2 * song.tpq;       // décompte de 2 temps
-  pr = { steps, tpq: song.tpq, tpm: song.tpm, bpm, wait: $('wait').checked, m1, m2, tick0, cur: tick0,
+  pr = { steps, tpq: song.tpq, tpm: song.tpm, num: song.num || 4, den: song.den || 4, bpm, wait: $('wait').checked, m1, m2, tick0, cur: tick0,
          end: m2 * song.tpm, hits: 0, wrong: 0, deltas: [], over: false };
   if (again !== true) $('res').textContent = '';      // en boucle : le résultat du dernier passage reste affiché
   $('start').textContent = '■ Arrêter'; startMet();
@@ -1504,6 +1527,49 @@ function endDrag(e) {
   pr.hits = pr.steps.reduce((a, s) => a + s.got.length, 0);
 }
 cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
+/* --- Micro : détecte seulement l'attaque d'une nouvelle note (hausse brusque du niveau sonore), pas sa hauteur --- */
+let mic = null;
+async function micStart() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const ac = new (window.AudioContext || window.webkitAudioContext)(), an = ac.createAnalyser();
+    an.fftSize = 1024; ac.createMediaStreamSource(stream).connect(an);     // jamais relié aux haut-parleurs
+    if (ac.state === 'suspended') ac.resume();
+    mic = { stream, ac, an, buf: new Float32Array(an.fftSize), hist: [], last: 0, n: 0 };
+    document.body.classList.add('mic');
+    if ($('metOn').checked) { $('metOn').checked = false; applySettings(); }   // le clac serait entendu comme une note
+  } catch (e) {
+    $('micOn').checked = false; document.body.classList.remove('mic');
+    alert('Micro indisponible : ' + (e && e.name === 'NotAllowedError' ? 'autorisation refusée (à accorder dans les réglages du navigateur).' : (e && e.message) || e));
+  }
+}
+function micStop() {
+  if (!mic) { document.body.classList.remove('mic'); return; }
+  mic.stream.getTracks().forEach(t => t.stop()); mic.ac.close(); mic = null; document.body.classList.remove('mic');
+}
+$('micOn').addEventListener('change', e => { if (e.target.checked) micStart(); else micStop(); });
+$('micThr').addEventListener('input', e => { $('micThrV').textContent = e.target.value; });
+function micTick() {
+  if (!mic) return;
+  mic.an.getFloatTimeDomainData(mic.buf);
+  let sum = 0; for (let i = 0; i < mic.buf.length; i++) sum += mic.buf[i] * mic.buf[i];
+  const db = 20 * Math.log10(Math.sqrt(sum / mic.buf.length) + 1e-6), now = performance.now(), thr = +$('micThr').value || 8;
+  mic.hist.push({ t: now, db }); while (mic.hist.length && now - mic.hist[0].t > 200) mic.hist.shift();
+  let ref = Infinity; mic.hist.forEach(h => { if (now - h.t >= 40) ref = Math.min(ref, h.db); });   // niveau le plus bas des 200 dernières ms
+  const hit = ref !== Infinity && db - ref >= thr && db > -60 && now - mic.last > 220;
+  if (hit) { mic.last = now; mic.n++; micOnset(); }
+  $('micLvl').style.width = Math.max(0, Math.min(100, (db + 70) / 70 * 100)) + '%';
+  $('micLvl').classList.toggle('hit', now - mic.last < 150);
+  $('micDb').textContent = Math.round(db) + ' dB · ' + mic.n; $('micThrV').textContent = thr;
+}
+function micOnset() {                                       // une attaque = la note (ou l'accord) attendue est considérée comme jouée
+  if (!pr || pr.over || pr.drag || mode !== 'practice') return;
+  let s = null;
+  if (pr.wait) { s = pr.steps.find(x => !x.done); if (s === pr.steps[0] && pr.cur < s.tick - pr.tpq * 0.5) return; }   // pas pendant le décompte
+  else { let bd = pr.tpq * 0.5; pr.steps.forEach(x => { if (!x.done && !x.missed && Math.abs(pr.cur - x.tick) <= bd) { bd = Math.abs(pr.cur - x.tick); s = x; } }); }
+  if (!s) return;                                           // son sans note attendue : ignoré (la hauteur n'est pas connue)
+  const now = performance.now(); s.midis.forEach(m => practiceHit(m, now));
+}
 const CHORD_MS = 150;     // les notes d'un accord doivent être jouées à moins de 150 ms de la première
 function updatePractice(dt) {
   if (!pr || pr.over || pr.drag) return;       // pendant un glissement du doigt, la partition est figée
@@ -1590,7 +1656,7 @@ function resize() {
 window.addEventListener('resize', resize);
 function frame(t) {
   const dt = Math.min(0.05, (t - last) / 1000); last = t;
-  update(dt); updateRate(); render(); updateKeyHighlight();
+  update(dt); updateRate(); render(); updateKeyHighlight(); micTick();
   requestAnimationFrame(frame);
 }
 
